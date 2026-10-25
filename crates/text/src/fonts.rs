@@ -792,6 +792,11 @@ pub(crate) fn system_font_dirs() -> Vec<std::path::PathBuf> {
             v.push(h.join(".local/share/fonts"));
             v.push(h.join(".fonts"));
         }
+        // WSL's own font directories have no Chinese faces. Windows' Fonts folder is mounted
+        // beside them; document text uses the same files the UI fallback does.
+        if let Some(dir) = crate::cjk::wsl_windows_font_dir() {
+            v.push(dir);
+        }
     }
     v
 }
@@ -834,6 +839,13 @@ mod tests {
         let dirs = super::system_font_dirs();
         assert!(dirs.iter().any(|d| d.ends_with("run/host/fonts")));
         assert!(dirs.iter().any(|d| d.ends_with("run/host/user-fonts")));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn wsl_scans_the_mounted_windows_font_directory() {
+        let Some(dir) = crate::cjk::wsl_windows_font_dir() else { return };
+        assert!(super::system_font_dirs().iter().any(|d| d == &dir));
     }
 
     /// The bundled UI fonts cover Czech (the `cs` UI language) on their own: every letter with a

@@ -332,6 +332,10 @@ fn fontconfig_font_covers_sample(bytes: &[u8], family: &str, script: CjkScript) 
 
     let index = face_index_for_family(bytes, family);
     let Ok(font) = skrifa::FontRef::from_index(bytes, index) else { return false };
+    // A CFF face maps the sample and then draws boxes in the UI (egui only rasterizes glyf).
+    if !has_table(bytes, index, b"glyf") {
+        return false;
+    }
     let sample = match script {
         CjkScript::Japanese => "レイヤー図",
         CjkScript::SimplifiedChinese => "图层",
@@ -363,6 +367,75 @@ fn fontconfig_cjk_font(_: CjkScript) -> Option<FontFile> {
     None
 }
 
+/// Windows' CJK faces, relative to a `Fonts` directory (`C:\Windows\Fonts`, or that folder
+/// mounted under WSL). Most preferred first.
+fn windows_cjk_files(dir: &std::path::Path, script: CjkScript) -> Vec<FontFile> {
+    let w = |file: &str, family: &str| FontFile { path: dir.join(file), family: family.to_string() };
+    match script {
+        CjkScript::Japanese => vec![w("YuGothR.ttc", "Yu Gothic"), w("YuGothM.ttc", "Yu Gothic"), w("meiryo.ttc", "Meiryo"), w("msgothic.ttc", "")],
+        CjkScript::SimplifiedChinese => vec![w("msyh.ttc", "Microsoft YaHei"), w("msyh.ttf", ""), w("simsun.ttc", "")],
+        CjkScript::TraditionalChinese => vec![w("msjh.ttc", "Microsoft JhengHei"), w("msjh.ttf", ""), w("mingliu.ttc", "")],
+        CjkScript::Korean => vec![w("malgun.ttf", ""), w("gulim.ttc", "")],
+    }
+}
+
+/// The Windows `Fonts` directory as WSL mounts it (`/mnt/c/Windows/Fonts`). Linux under WSL
+/// does not ship CJK fonts of its own, so Chinese drawn with only the Linux list comes out as
+/// boxes. `None` outside WSL, or when the folder is not mounted.
+pub fn wsl_windows_font_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        DIR.get_or_init(detect_wsl_windows_font_dir).clone()
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn detect_wsl_windows_font_dir() -> Option<std::path::PathBuf> {
+    let mut buf = [0u8; 256];
+    let mut file = std::fs::File::open("/proc/sys/kernel/osrelease").ok()?;
+    let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+    let release = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+    if !release.contains("microsoft") && !release.contains("wsl") {
+        return None;
+    }
+    let mut letters = Vec::new();
+    for key in ["SystemRoot", "WINDIR"] {
+        let Ok(value) = std::env::var(key) else { continue };
+        let mut chars = value.chars();
+        let Some(letter) = chars.next() else { continue };
+        if letter.is_ascii_alphabetic() && chars.next() == Some(':') {
+            letters.push(letter.to_ascii_lowercase());
+        }
+    }
+    letters.push('c');
+    for letter in letters {
+        let dir = std::path::PathBuf::from(format!("/mnt/{letter}/Windows/Fonts"));
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    let rd = std::fs::read_dir("/mnt").ok()?;
+    for entry in rd.flatten().take(26) {
+        let dir = entry.path().join("Windows/Fonts");
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// Append `extra` paths that are not already in `files`.
+fn push_new(files: &mut Vec<FontFile>, extra: impl IntoIterator<Item = FontFile>) {
+    for file in extra {
+        if !files.iter().any(|have| have.path == file.path) {
+            files.push(file);
+        }
+    }
+}
+
 /// System font files for `script`, most preferred first. Paths that don't exist are included;
 /// callers skip them.
 #[cfg(not(target_arch = "wasm32"))]
@@ -381,14 +454,8 @@ pub fn font_files(script: CjkScript) -> Vec<FontFile> {
             Korean => vec![f("/System/Library/Fonts/AppleSDGothicNeo.ttc", "Apple SD Gothic Neo")],
         }
     } else if cfg!(target_os = "windows") {
-        let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-        let w = |file: &str, family: &'static str| FontFile { path: std::path::Path::new(&dir).join("Fonts").join(file), family: family.to_string() };
-        match script {
-            Japanese => vec![w("YuGothR.ttc", "Yu Gothic"), w("YuGothM.ttc", "Yu Gothic"), w("meiryo.ttc", "Meiryo"), w("msgothic.ttc", "")],
-            SimplifiedChinese => vec![w("msyh.ttc", "Microsoft YaHei"), w("msyh.ttf", ""), w("simsun.ttc", "")],
-            TraditionalChinese => vec![w("msjh.ttc", "Microsoft JhengHei"), w("msjh.ttf", ""), w("mingliu.ttc", "")],
-            Korean => vec![w("malgun.ttf", ""), w("gulim.ttc", "")],
-        }
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        windows_cjk_files(&std::path::Path::new(&windir).join("Fonts"), script)
     } else {
         // One Noto Sans CJK collection covers all four scripts; the face picks the glyph forms.
         let noto = match script {
@@ -433,10 +500,13 @@ pub fn font_files(script: CjkScript) -> Vec<FontFile> {
             ],
         });
         let mut files = with_flatpak_host_fonts(v);
-        if let Some(font) = fontconfig_cjk_font(script)
-            && !files.iter().any(|file| file.path == font.path)
-        {
-            files.push(font);
+        // Before Fontconfig: a WSL install usually has YaHei / Yu Gothic here and nothing under
+        // /usr/share/fonts. Fontconfig stays last so a distro CJK face still wins when it exists.
+        if let Some(dir) = wsl_windows_font_dir() {
+            push_new(&mut files, windows_cjk_files(&dir, script));
+        }
+        if let Some(font) = fontconfig_cjk_font(script) {
+            push_new(&mut files, [font]);
         }
         files
     }
@@ -473,11 +543,82 @@ pub fn last_resort_files() -> Vec<FontFile> {
         let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
         vec![FontFile { path: std::path::Path::new(&dir).join("Fonts").join("ARIALUNI.TTF"), family: String::new() }]
     } else {
-        with_flatpak_host_fonts(vec![
+        let mut files = with_flatpak_host_fonts(vec![
             f("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"),
             f("/usr/share/fonts/google-droid-sans-fonts/DroidSansFallbackFull.ttf"),
-        ])
+        ]);
+        if let Some(dir) = wsl_windows_font_dir() {
+            // Tried only after each script's own list missed. YaHei covers Han and kana; Malgun
+            // and JhengHei cover the scripts a Simplified Chinese Windows install may lack.
+            push_new(
+                &mut files,
+                ["msyh.ttc", "msyh.ttf", "simsun.ttc", "YuGothR.ttc", "malgun.ttf", "msjh.ttc", "mingliu.ttc"]
+                    .into_iter()
+                    .map(|file| FontFile { path: dir.join(file), family: String::new() }),
+            );
+        }
+        files
     }
+}
+
+/// Whether face `index` of `font` contains an sfnt table `tag`.
+fn has_table(font: &[u8], index: u32, tag: &[u8; 4]) -> bool {
+    fn u16_at(font: &[u8], o: usize) -> Option<u16> {
+        let b = font.get(o..o.checked_add(2)?)?;
+        Some(u16::from_be_bytes([b[0], b[1]]))
+    }
+    fn u32_at(font: &[u8], o: usize) -> Option<u32> {
+        let b = font.get(o..o.checked_add(4)?)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    let dir = if font.get(..4) == Some(b"ttcf") {
+        let Ok(index) = usize::try_from(index) else { return false };
+        let Some(slot) = index.checked_mul(4).and_then(|n| 12usize.checked_add(n)) else { return false };
+        let Some(off) = u32_at(font, slot) else { return false };
+        off as usize
+    } else if index == 0 {
+        0
+    } else {
+        return false;
+    };
+    let Some(tables) = dir.checked_add(4).and_then(|o| u16_at(font, o)) else { return false };
+    (0..usize::from(tables).min(64)).any(|i| {
+        i.checked_mul(16)
+            .and_then(|n| dir.checked_add(12)?.checked_add(n))
+            .and_then(|rec| font.get(rec..rec.checked_add(4)?))
+            .is_some_and(|have| have == tag)
+    })
+}
+
+/// Face to register as a UI fallback for `sample`, or `None` when no face can draw it.
+///
+/// egui rasterizes TrueType `glyf` outlines only. A CFF/CFF2 face still has a character map, so
+/// it looks covered and then paints empty boxes, and the loader used to stop there. The named
+/// family goes first; other faces of a collection are tried when that one cannot draw `sample`.
+pub fn ui_face(bytes: &[u8], family: &str, sample: char) -> Option<u32> {
+    use skrifa::raw::FileRef;
+    use skrifa::MetadataProvider;
+
+    let preferred = face_index_for_family(bytes, family);
+    let mut order = vec![preferred];
+    if let Ok(FileRef::Collection(collection)) = FileRef::new(bytes) {
+        for (i, _) in collection.iter().enumerate().take(32) {
+            let Ok(i) = u32::try_from(i) else { continue };
+            if i != preferred {
+                order.push(i);
+            }
+        }
+    }
+    for index in order {
+        if !has_table(bytes, index, b"glyf") {
+            continue;
+        }
+        let Ok(font) = skrifa::FontRef::from_index(bytes, index) else { continue };
+        if font.charmap().map(sample).is_some_and(|gid| gid.to_u32() != 0) {
+            return Some(index);
+        }
+    }
+    None
 }
 
 /// macOS ships PingFang as a pre-installed "mobile asset" outside `/System/Library/Fonts`
@@ -634,6 +775,43 @@ mod tests {
         let inter = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
         assert_eq!(face_index_for_family(inter, "Inter"), 0);
         assert_eq!(face_index_for_family(inter, ""), 0);
+    }
+
+    /// The UI fallback can only use a TrueType outline. Inter draws Latin and has no Han, so a
+    /// Chinese character must not be reported as covered (that is what paints a box and stops
+    /// the search).
+    #[test]
+    fn ui_face_requires_a_truetype_glyph() {
+        let inter = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+        assert_eq!(ui_face(inter, "Inter", 'A'), Some(0));
+        assert_eq!(ui_face(inter, "", '图'), None);
+        assert_eq!(ui_face(inter, "Inter", '层'), None);
+        for bad in [&b""[..], b"ttcf", b"OTTO", &b"\0\x01\0\0"[..]] {
+            assert_eq!(ui_face(bad, "", '图'), None);
+            assert!(!has_table(bad, 0, b"glyf"));
+        }
+    }
+
+    #[test]
+    fn windows_cjk_files_keep_yahei_first_for_simplified_chinese() {
+        let dir = std::path::Path::new("/mnt/c/Windows/Fonts");
+        let files = windows_cjk_files(dir, SimplifiedChinese);
+        assert_eq!(files[0].path, dir.join("msyh.ttc"));
+        assert_eq!(files[0].family, "Microsoft YaHei");
+        assert!(files.iter().any(|f| f.path == dir.join("simsun.ttc")));
+    }
+
+    /// On WSL the Linux candidate list also names the mounted Windows fonts. Elsewhere this
+    /// directory is absent and the list is unchanged.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wsl_mount_adds_windows_cjk_fonts() {
+        let Some(dir) = wsl_windows_font_dir() else { return };
+        assert!(dir.ends_with("Windows/Fonts"), "{}", dir.display());
+        let files = font_files(SimplifiedChinese);
+        assert!(files.iter().any(|f| f.path == dir.join("msyh.ttc")), "YaHei missing from {files:?}");
+        let last = last_resort_files();
+        assert!(last.iter().any(|f| f.path == dir.join("msyh.ttc")));
     }
 
     #[cfg(target_os = "linux")]

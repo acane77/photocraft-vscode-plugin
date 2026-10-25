@@ -25,7 +25,7 @@
 
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
 use egui::{FontData, FontFamily, FontId, Shape};
-use photocraft_text::cjk::{self, CjkChar, CjkScript, FontFile};
+use photocraft_text::cjk::{self, CjkScript, FontFile};
 use photocraft_text::craft_fonts::{self, CraftFont};
 use photocraft_text::scripts::{self, Script};
 use std::path::PathBuf;
@@ -50,6 +50,9 @@ pub struct Sources {
     pub covers: fn(&[u8], char) -> Option<u32>,
     /// Embedded fonts tried before `files` for a script (craft-fonts' Japanese fonts).
     pub embedded: fn(CjkScript) -> Vec<&'static CraftFont>,
+    /// True while this source's font list may still grow (the Linux Fontconfig scan). Fake
+    /// sources are finished immediately, so a scan started by another test cannot stall them.
+    pub fontconfig_pending: fn() -> bool,
 }
 
 /// craft-fonts' Japanese fonts for the Japanese script, UI face first (empty without craft-fonts).
@@ -76,6 +79,7 @@ impl Sources {
             scripts: scripts::system_candidates,
             covers: scripts::covering_face,
             embedded: craft_embedded,
+            fontconfig_pending: cjk::fontconfig_cjk_scan_pending,
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -87,6 +91,7 @@ impl Sources {
             scripts: |_| Vec::new(),
             covers: scripts::covering_face,
             embedded: craft_embedded,
+            fontconfig_pending: || false,
         }
     }
 }
@@ -142,23 +147,28 @@ impl CjkFallback {
         self.tried.len() >= 4 && self.last_resort_tried
     }
 
-    /// The next font to register for a character of kind `kind` that no current font covers:
-    /// the first readable file of the first untried script (the character's preferred script,
-    /// then the locale order), then the last-resort fonts. `None` when nothing is left.
-    pub fn next_font(&mut self, kind: CjkChar) -> Option<(String, FontData)> {
+    /// The next font to register for `sample`, which no current font covers: the first file of
+    /// the first untried script (the character's preferred script, then the locale order) that
+    /// can actually draw `sample`, then the last-resort fonts. `None` when nothing is left.
+    ///
+    /// A file that merely exists is not enough. egui paints a box for a face whose outlines it
+    /// cannot rasterize, and stopping at that file left Chinese as boxes when a later face
+    /// (YaHei on WSL, WenQuanYi, a static Noto) could draw it.
+    pub fn next_font(&mut self, sample: char) -> Option<(String, FontData)> {
+        let kind = cjk::classify(sample)?;
         let order = self.order();
         let scripts: Vec<CjkScript> = std::iter::once(kind.preferred(&order)).chain(order).collect();
         for s in scripts {
             if self.tried.contains(&s) {
                 continue;
             }
-            if let Some(f) = self.load_embedded(s) {
+            if let Some(f) = self.load_embedded(s, sample) {
                 self.tried.push(s);
                 return Some(f);
             }
-            let fontconfig_pending = cjk::fontconfig_cjk_scan_pending();
+            let fontconfig_pending = (self.sources.fontconfig_pending)();
             let files = (self.sources.files)(s);
-            if let Some(f) = self.load_first(&files) {
+            if let Some(f) = self.load_first(&files, sample) {
                 self.tried.push(s);
                 return Some(f);
             }
@@ -170,7 +180,7 @@ impl CjkFallback {
         if !self.last_resort_tried {
             self.last_resort_tried = true;
             let files = (self.sources.last_resort)();
-            return self.load_first(&files);
+            return self.load_first(&files, sample);
         }
         None
     }
@@ -210,27 +220,40 @@ impl CjkFallback {
         None
     }
 
-    /// The first embedded (craft-fonts) font for `s`, registered from its static bytes.
-    fn load_embedded(&mut self, s: CjkScript) -> Option<(String, FontData)> {
-        let f = (self.sources.embedded)(s).into_iter().find(|f| !f.bytes.is_empty())?;
-        let path = PathBuf::from(format!("craft-fonts/{} {}", f.family, f.style));
-        if self.loaded.contains(&path) {
-            return None;
+    /// The first embedded (craft-fonts) font for `s` that draws `sample`, registered from its static bytes.
+    fn load_embedded(&mut self, s: CjkScript, sample: char) -> Option<(String, FontData)> {
+        for f in (self.sources.embedded)(s) {
+            if f.bytes.is_empty() {
+                continue;
+            }
+            let path = PathBuf::from(format!("craft-fonts/{} {}", f.family, f.style));
+            if self.loaded.contains(&path) {
+                continue;
+            }
+            // Family is unused: these files are one face. Index 0 is that face.
+            if cjk::ui_face(f.bytes, "", sample).is_none() {
+                continue;
+            }
+            self.loaded.push(path.clone());
+            let name = format!("{FONT_PREFIX}-{}", self.registered.len());
+            log::info!("UI font fallback: registered embedded {} as {name}", path.display());
+            self.registered.push((name.clone(), path, 0));
+            return Some((name, FontData::from_static(f.bytes)));
         }
-        self.loaded.push(path.clone());
-        let name = format!("{FONT_PREFIX}-{}", self.registered.len());
-        log::info!("UI font fallback: registered embedded {} as {name}", path.display());
-        self.registered.push((name.clone(), path, 0));
-        Some((name, FontData::from_static(f.bytes)))
+        None
     }
 
-    fn load_first(&mut self, files: &[FontFile]) -> Option<(String, FontData)> {
+    /// The first file whose chosen face has a TrueType glyph for `sample`.
+    fn load_first(&mut self, files: &[FontFile], sample: char) -> Option<(String, FontData)> {
         for f in files {
             if self.loaded.contains(&f.path) {
                 continue;
             }
             let Some(bytes) = read_font(&f.path) else { continue };
-            let index = cjk::face_index_for_family(&bytes, &f.family);
+            let Some(index) = cjk::ui_face(&bytes, &f.family, sample) else {
+                log::debug!("UI font fallback: {} has no TrueType glyph for U+{:04X}", f.path.display(), u32::from(sample));
+                continue;
+            };
             self.loaded.push(f.path.clone());
             let name = format!("{FONT_PREFIX}-{}", self.registered.len());
             log::info!("UI font fallback: registered {} (face {index}) as {name}", f.path.display());
@@ -386,14 +409,11 @@ impl egui::Plugin for CjkFontPlugin {
             return;
         }
         let Some(c) = missing_char(ctx, &output.shapes, &self.0) else { return };
-        let font = match cjk::classify(c) {
-            Some(kind) => self.0.next_font(kind),
-            None => self.0.next_script_font(c),
-        };
+        let font = if cjk::classify(c).is_some() { self.0.next_font(c) } else { self.0.next_script_font(c) };
         if let Some((name, data)) = font {
             add_to_all_families(ctx, name, data);
             ctx.request_repaint();
-        } else if cjk::classify(c).is_some() && cjk::fontconfig_cjk_scan_pending() {
+        } else if cjk::classify(c).is_some() && (self.0.sources.fontconfig_pending)() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         } else if !self.0.exhausted() || !self.0.scripts_exhausted() {
             // Nothing readable for this script; try the next one on the next frame.
@@ -546,6 +566,12 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("font.ttf"), include_bytes!("../../../assets/fonts/Inter-Regular.ttf")).unwrap();
             std::fs::write(dir.join("empty.ttf"), b"").unwrap();
+            // Hangul syllables used by the loader tests, including "카드 배경" and '가'.
+            std::fs::write(
+                dir.join("hangul.ttf"),
+                synthetic_font(&[(0xAC00, 0xAC00), (0xACBD, 0xACBD), (0xB4DC, 0xB4DC), (0xBC30, 0xBC30), (0xCE74, 0xCE74)]),
+            )
+            .unwrap();
             std::fs::write(dir.join("thai.ttf"), synthetic_font(&[(0x0E01, 0x0E5B)])).unwrap();
             std::fs::write(dir.join("arabic.ttf"), synthetic_font(&[(0x0600, 0x06FF)])).unwrap();
             std::fs::write(dir.join("devanagari.ttf"), synthetic_font(&[(0x0900, 0x097F)])).unwrap();
@@ -561,9 +587,10 @@ mod tests {
     fn fake_sources(locale: fn() -> Option<String>) -> Sources {
         Sources {
             locale,
-            // Korean has a readable "font", Japanese only broken files, Chinese none.
+            // Korean lists a readable Latin file first: it must be skipped for the face that
+            // actually maps Hangul. Japanese has only a broken file, Chinese none.
             files: |s| match s {
-                CjkScript::Korean => vec![fake("missing.ttc"), fake("empty.ttf"), fake("font.ttf")],
+                CjkScript::Korean => vec![fake("missing.ttc"), fake("empty.ttf"), fake("font.ttf"), fake("hangul.ttf")],
                 CjkScript::Japanese => vec![fake("empty.ttf")],
                 _ => vec![],
             },
@@ -571,6 +598,7 @@ mod tests {
             scripts: |_| Vec::new(),
             covers: scripts::covering_face,
             embedded: no_embedded,
+            fontconfig_pending: || false,
         }
     }
 
@@ -578,18 +606,19 @@ mod tests {
     fn picks_preferred_script_skips_unreadable_and_exhausts() {
         let mut fb = CjkFallback::new(fake_sources(|| Some("en_US".into())));
         assert!(!fb.exhausted());
-        // Hangul: Korean first; missing and empty files are skipped.
-        let (name, data) = fb.next_font(CjkChar::Hangul).expect("korean font");
+        // Hangul: Korean first. Missing, empty and the Latin file are skipped; the covering face is used.
+        let (name, data) = fb.next_font('가').expect("korean font");
         assert!(name.starts_with(FONT_PREFIX));
         assert_eq!(data.index, 0);
+        assert!(fb.registered[0].1.ends_with("hangul.ttf"), "Inter must not count as a Hangul font");
         assert_eq!(fb.tried, vec![CjkScript::Korean]);
-        // Han on an English locale: SC, TC, JA have nothing readable, and the last-resort file was
-        // already loaded, so nothing new; everything is now tried.
-        assert!(fb.next_font(CjkChar::Han).is_none());
+        // Han on an English locale: SC, TC and JA have nothing that draws it, and the last-resort
+        // file is the same Latin face, so nothing new is registered.
+        assert!(fb.next_font('图').is_none());
         assert!(fb.exhausted());
         assert_eq!(fb.tried, vec![CjkScript::Korean, CjkScript::SimplifiedChinese, CjkScript::TraditionalChinese, CjkScript::Japanese]);
         assert_eq!(fb.registered.len(), 1, "a file is read at most once");
-        assert!(fb.next_font(CjkChar::Kana).is_none());
+        assert!(fb.next_font('あ').is_none());
     }
 
     #[test]
@@ -607,9 +636,10 @@ mod tests {
                 scripts: |_| Vec::new(),
                 covers: scripts::covering_face,
                 embedded: no_embedded,
+                fontconfig_pending: || false,
             });
             fb.order = Some(cjk::script_order(Some(loc)));
-            assert!(fb.next_font(CjkChar::Han).is_none());
+            assert!(fb.next_font('图').is_none());
             assert_eq!(fb.tried[0], first, "{loc}");
         }
     }
@@ -728,6 +758,7 @@ mod tests {
             },
             covers: scripts::covering_face,
             embedded: no_embedded,
+            fontconfig_pending: || false,
         }
     }
 
@@ -781,7 +812,7 @@ mod tests {
         assert!(fallback.next_script_font('ส').is_none());
         assert!(fallback.next_script_font('A').is_none(), "Latin is never a fallback script");
         assert_eq!(fallback.scripts_tried, [Script::Thai]);
-        assert!(fallback.next_font(CjkChar::Hangul).is_some());
+        assert!(fallback.next_font('가').is_some());
     }
 
     #[test]
@@ -847,7 +878,7 @@ mod tests {
         let _ = render(&ctx, "Layer 1 – café");
         let n = ctx.fonts(|f| f.definitions().font_data.keys().filter(|k| k.starts_with(FONT_PREFIX)).count());
         assert_eq!(n, 0, "Latin text loads nothing");
-        // Hangul isn't in the stand-in font, but the Korean candidate must have been registered.
+        // The Latin file is skipped; the face that maps these syllables is registered.
         let _ = render(&ctx, "카드 배경");
         let fonts = ctx.fonts(|f| f.definitions().clone());
         let name = format!("{FONT_PREFIX}-0");
@@ -859,7 +890,15 @@ mod tests {
 
     /// No system fonts at all: craft-fonts alone draws Japanese.
     fn craft_only(locale: fn() -> Option<String>) -> Sources {
-        Sources { locale, files: |_| vec![], last_resort: Vec::new, scripts: |_| Vec::new(), covers: scripts::covering_face, embedded: craft_embedded }
+        Sources {
+            locale,
+            files: |_| vec![],
+            last_resort: Vec::new,
+            scripts: |_| Vec::new(),
+            covers: scripts::covering_face,
+            embedded: craft_embedded,
+            fontconfig_pending: || false,
+        }
     }
 
     #[test]
@@ -898,6 +937,7 @@ mod tests {
                 scripts: |_| Vec::new(),
                 covers: scripts::covering_face,
                 embedded: no_embedded,
+                fontconfig_pending: || false,
             },
         );
         assert!(render(&ctx, "Layer 1 – café"));
